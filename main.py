@@ -146,7 +146,7 @@ intents.presences = True
 
 class SuporteBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!ff ", intents=intents)
+        super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
         self.add_view(PainelSuporteView())
@@ -202,4 +202,201 @@ class PainelSuporteView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="Suporte Offline", style=discord.ButtonStyle.secondary, emoji="🔴", custom_id="suporte_
+    @discord.ui.button(label="Suporte Offline", style=discord.ButtonStyle.secondary, emoji="🔴", custom_id="suporte_plantao_offline")
+    async def suporte_offline(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not pode_usar_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Apenas **Suporte**, **ADM**, **Gerente** e **Dono** podem usar este painel.",
+                ephemeral=True,
+            )
+        plantao = carregar_json(ARQUIVO_PLANTAO_SUP, {})
+        plantao[str(interaction.user.id)] = False
+        salvar_json(ARQUIVO_PLANTAO_SUP, plantao)
+        await interaction.response.send_message(
+            "🔴 Você agora está **OFFLINE** no plantão de suporte e não receberá tickets.",
+            ephemeral=True,
+        )
+
+
+class TicketPrivadoView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Fechar Ticket", style=discord.ButtonStyle.red, emoji="🔒", custom_id="ticket_suporte_fechar")
+    async def fechar_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not pode_usar_staff(interaction.user):
+            return await interaction.response.send_message(
+                "❌ Apenas **Suporte**, **ADM**, **Gerente** e **Dono** podem fechar este ticket.",
+                ephemeral=True,
+            )
+        await interaction.response.send_message("🔒 Fechando ticket de suporte em 5 segundos...")
+        await asyncio.sleep(5)
+        await apagar_canal_seguro(interaction.channel)
+
+
+class PainelAbrirTicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Abrir Ticket", style=discord.ButtonStyle.blurple, emoji="🎫", custom_id="ticket_suporte_abrir")
+    async def abrir_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        usuario = interaction.user
+
+        canal_existente = discord.utils.get(guild.text_channels, topic=f"ticket_user:{usuario.id}")
+        if canal_existente:
+            return await interaction.response.send_message(
+                f"❌ Você já possui um ticket aberto: {canal_existente.mention}",
+                ephemeral=True,
+            )
+
+        donos, suporte_sorteado = buscar_donos_e_suporte_ticket(guild)
+
+        ov = {
+            guild.default_role: discord.PermissionOverwrite(read_messages=False),
+            guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True, manage_channels=True),
+            usuario: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+        }
+
+        for cargo in guild.roles:
+            if any(palavra in cargo.name.lower() for palavra in CARGOS_SUPORTE + ("mediador", "gerente", "adm", "admin")):
+                ov[cargo] = discord.PermissionOverwrite(read_messages=False)
+
+        for d in donos:
+            ov[d] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+
+        if suporte_sorteado:
+            ov[suporte_sorteado] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+
+        nome_canal = f"ticket-{usuario.name[:12]}".lower().replace(" ", "-")
+        canal = await guild.create_text_channel(
+            name=nome_canal,
+            overwrites=ov,
+            topic=f"ticket_user:{usuario.id}",
+        )
+
+        mencoes = [usuario.mention]
+        mencoes.extend(d.mention for d in donos)
+        if suporte_sorteado:
+            mencoes.append(suporte_sorteado.mention)
+
+        emb = discord.Embed(
+            title="🎫 ATENDIMENTO DE SUPORTE • ORG STORM 7",
+            description=(
+                f"Olá {usuario.mention}! Explique sua dúvida ou problema abaixo que a equipe já vai te atender.\n\n"
+                f"🎧 **Suporte Sorteado:** {suporte_sorteado.mention if suporte_sorteado else '⚠️ Nenhum suporte online no momento'}\n"
+                f"👑 **Dono da Org:** {', '.join(d.mention for d in donos) if donos else 'Não definido'}"
+            ),
+            color=discord.Color.teal(),
+        )
+        if URL_LOGO_STORM.startswith("http"):
+            emb.set_thumbnail(url=URL_LOGO_STORM)
+
+        await canal.send(content=" ".join(mencoes), embed=emb, view=TicketPrivadoView())
+        await interaction.response.send_message(f"✅ Seu ticket foi aberto: {canal.mention}", ephemeral=True)
+
+
+@bot.event
+async def on_ready():
+    for g in bot.guilds:
+        try:
+            await corrigir_bloqueios_staff(g)
+        except Exception as e:
+            print(f"Erro ao ajustar permissões em {g.name}: {e}", flush=True)
+        bot.tree.copy_global_to(guild=g)
+        await bot.tree.sync(guild=g)
+    print(f"🎧 SUPORTE STORM 7 {bot.user} online!", flush=True)
+
+
+@bot.tree.command(name="aviso", description="[SUPORTE/ADM/GERENTE/DONO] Envia um aviso oficial formatado pelo bot")
+@apenas_staff()
+@app_commands.describe(
+    titulo="Título do aviso (ex: NOVIDADES NA ORG ⚡)",
+    mensagem="Texto do aviso (use \\n para pular linha)",
+    canal="Canal onde o aviso será postado (se vazio, posta neste canal)",
+    mencionar="Escolha se deseja marcar @everyone ou @here",
+)
+@app_commands.choices(
+    mencionar=[
+        app_commands.Choice(name="Não mencionar ninguém", value="nenhum"),
+        app_commands.Choice(name="Mencionar @everyone", value="everyone"),
+        app_commands.Choice(name="Mencionar @here", value="here"),
+    ]
+)
+async def aviso_cmd(
+    i: discord.Interaction,
+    titulo: str,
+    mensagem: str,
+    canal: discord.TextChannel = None,
+    mencionar: str = "nenhum",
+):
+    destino = canal or i.channel
+    texto_formatado = mensagem.replace("\\n", "\n")
+
+    emb = discord.Embed(
+        title=f"📢 {titulo.strip()}",
+        description=texto_formatado,
+        color=discord.Color.gold(),
+    )
+    if URL_LOGO_STORM.startswith("http"):
+        emb.set_thumbnail(url=URL_LOGO_STORM)
+    emb.set_footer(text=f"ORG STORM 7 ⚡ • Enviado por {i.user.display_name}")
+
+    conteudo_mencao = None
+    allowed = discord.AllowedMentions.none()
+    if mencionar == "everyone":
+        conteudo_mencao = "@everyone"
+        allowed = discord.AllowedMentions(everyone=True)
+    elif mencionar == "here":
+        conteudo_mencao = "@here"
+        allowed = discord.AllowedMentions(everyone=True)
+
+    await destino.send(content=conteudo_mencao, embed=emb, allowed_mentions=allowed)
+    await i.response.send_message(f"✅ Aviso publicado com sucesso em {destino.mention}!", ephemeral=True)
+
+
+@bot.tree.command(name="painel-suporte", description="[SUPORTE/ADM/GERENTE/DONO] Cria o painel Online/Offline de suporte")
+@apenas_staff()
+async def painel_suporte(i: discord.Interaction):
+    emb = discord.Embed(
+        title="🎧 PLANTÃO DE SUPORTE • STORM 7",
+        description=(
+            "Painel para **Suporte** marcar presença no servidor.\n"
+            "• Clique em **🟢 Suporte Online** para receber tickets de atendimento\n"
+            "• Clique em **🔴 Suporte Offline** quando sair\n"
+            "• Base da hierarquia: mostre seu valor para subir!"
+        ),
+        color=discord.Color.teal(),
+    )
+    if URL_LOGO_STORM.startswith("http"):
+        emb.set_thumbnail(url=URL_LOGO_STORM)
+    await i.response.send_message(embed=emb, view=PainelSuporteView())
+
+
+@bot.tree.command(name="painel-ticket", description="[SUPORTE/ADM/GERENTE/DONO] Posta o painel de Ticket de Suporte")
+@apenas_staff()
+async def painel_ticket(i: discord.Interaction):
+    emb = discord.Embed(
+        title="🎫 CENTRAL DE SUPORTE • ORG STORM 7",
+        description=(
+            "Precisa de ajuda, tem dúvidas ou quer reportar algo?\n"
+            "Clique no botão **`🎫 Abrir Ticket`** abaixo para iniciar um atendimento privado com nossa equipe!"
+        ),
+        color=discord.Color.blurple(),
+    )
+    if URL_LOGO_STORM.startswith("http"):
+        emb.set_thumbnail(url=URL_LOGO_STORM)
+    await i.response.send_message(embed=emb, view=PainelAbrirTicketView())
+
+
+@bot.command(name="sync")
+async def sync_cmd(ctx):
+    if not pode_usar_staff(ctx.author):
+        return await ctx.send("❌ Apenas **Suporte**, **ADM**, **Gerente** e **Dono** podem usar este comando.")
+    bot.tree.copy_global_to(guild=ctx.guild)
+    await bot.tree.sync(guild=ctx.guild)
+    await ctx.send("✅ Comandos sincronizados!")
+
+
+manter_vivo()
+bot.run(os.environ.get("TOKEN"))
